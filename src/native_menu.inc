@@ -139,8 +139,8 @@ static void on_main_menu_create(void *self, void *other)
     coopIndex = at;
     set_tab(self, mainMenuId, "option_labels", at, str(&a, T("Кооператив", "Co-op")));
     set_tab(self, mainMenuId, "option_tooltips", at,
-            str(&b, T("Играть вдвоём через Steam: у каждого свой паук, сюжет общий",
-                      "Play together over Steam: a spider each, one shared story")));
+            str(&b, T("Играть вдвоём через Steam или TCP: у каждого свой паук, сюжет общий",
+                      "Play together over Steam or TCP: a spider each, one shared story")));
     set_tab(self, mainMenuId, "option_scripts", at, num(coopScript));
     set_tab(self, mainMenuId, "option_types", at, num(1)); /* 1 = button */
     clear_texts();
@@ -156,6 +156,7 @@ static Val *coop_script(void *self, void *other, Val *ret, int argc, Val **argv)
 enum
 {
     ITEM_HOST,
+    ITEM_HOST_TCP,
     ITEM_PASTE,
     ITEM_FIND,
     ITEM_COPY,
@@ -182,7 +183,10 @@ static void build_items(void)
     if (!bus->role)
     {
         if (player && !guestSlot)
+        {
             items[itemCount++] = ITEM_HOST;
+            items[itemCount++] = ITEM_HOST_TCP;
+        }
         items[itemCount++] = ITEM_PASTE;
         items[itemCount++] = ITEM_FIND;
     }
@@ -200,7 +204,9 @@ static const char *item_label(int it)
     switch (it)
     {
     case ITEM_HOST:
-        return T("Открыть мир для друга", "Open world to a friend");
+        return T("Открыть мир (Steam)", "Open world (Steam)");
+    case ITEM_HOST_TCP:
+        return T("Открыть мир (TCP)", "Open world (TCP)");
     case ITEM_PASTE:
         return T("Вставить приглашение", "Paste invite");
     case ITEM_FIND:
@@ -223,7 +229,7 @@ static void status_lines(const char **head, const char **hint)
     {
         *head = connected      ? T("Друг в игре", "Your friend is in")
                 : invite_ready() ? T("Мир открыт · ждём друга", "World open · waiting for your friend")
-                                 : T("Запускаю Porthole... (5-20 секунд)", "Starting Porthole... (5-20 seconds)");
+                                 : bus->status_text;
         *hint = connected      ? ""
                 : invite_ready() ? T("Приглашение уже в буфере обмена: вставьте его другу в чат (Ctrl+V)",
                                      "The invite is on the clipboard: paste it to your friend (Ctrl+V)")
@@ -262,7 +268,10 @@ static void refresh_sub(void *self, int force)
     {
         GameString a, b;
         FN(self, array_set, labels, num(i), str(&a, item_label(items[i])));
-        FN(self, array_set, tips, num(i), str(&b, ""));
+        FN(self, array_set, tips, num(i), str(&b, items[i] == ITEM_HOST_TCP
+                                                     ? T("Скопируйте свой IP Tailscale или LAN (Ctrl+C)",
+                                                         "Copy your Tailscale or LAN IP address (Ctrl+C)")
+                                                     : ""));
         FN(self, array_set, scripts, num(i), num(coopScript));
         FN(self, array_set, types, num(i), num(1));
     }
@@ -325,14 +334,25 @@ static void sub_action(void *self, int cursor)
     case ITEM_HOST:
         copiedFor[0] = 0;
         bus->status_text[0] = 0;
-        start_link(HOST);
+        start_link(HOST, 0);
+        break;
+    case ITEM_HOST_TCP:
+        if (clipboard_tcp_address())
+        {
+            copiedFor[0] = 0;
+            notice[0] = 0;
+            start_link(HOST, 1);
+        }
+        else
+            say(T("Скопируйте свой IP Tailscale или LAN (Ctrl+C) и нажмите ещё раз",
+                  "Copy your Tailscale or LAN IP address (Ctrl+C), then select this again"));
         break;
     case ITEM_PASTE:
         if (clipboard_invite())
         {
             bus->status_text[0] = 0;
             say(T("Приглашение найдено", "Invite found"));
-            start_link(GUEST);
+            start_link(GUEST, 0);
         }
         else
             say(T("В буфере обмена нет приглашения: скопируйте его из сообщения друга (Ctrl+C)",
@@ -350,7 +370,7 @@ static void sub_action(void *self, int cursor)
             say(T("Скопировано! Вставьте другу в чат (Ctrl+V)", "Copied! Paste it to your friend (Ctrl+V)"));
         }
         else
-            say(T("Porthole ещё запускается, подождите пару секунд", "Porthole is still starting, wait a moment"));
+            say(T("Приглашение готовится, подождите пару секунд", "The invite is still being prepared"));
         break;
     case ITEM_LEAVE:
         bus->disconnect = 1;
@@ -364,7 +384,7 @@ static void soft_pause_step(void *self, int subWasOpen);
 static void coop_menu_step(void *self)
 {
     int subWasOpen = subId >= 0;
-    /* The moment Porthole hands out the invite, it goes to the clipboard by itself. */
+    /* Copy the invite as soon as the network helper publishes it. */
     if (invite_ready() && strcmp(copiedFor, bus->invite))
     {
         clipboard_copy(bus->invite);
@@ -428,7 +448,7 @@ static void shadow_text(void *self, double x, double y, const char *text, int co
     FN(self, draw_set_valign, va);
 }
 /* In the co-op menu: a status block above the buttons, always visible. In play: one line at the
-   bottom that stays while something is pending (Porthole starting, waiting, connecting) and
+   bottom that stays while something is pending (starting, waiting, connecting) and
    fades a few seconds after anything else changes. */
 static char toastText[192];
 static DWORD toastAt;

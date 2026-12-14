@@ -21,7 +21,29 @@ static void clipboard_copy(const char *s)
     }
     CloseClipboard();
 }
-/* Finds an invite anywhere in the clipboard text ("вот код: WB3/..." pasted from a chat works too). */
+static int tcp_address_char(int c)
+{
+    return c > 0 && c < 128 && (isxdigit(c) || c == '.' || c == ':' || c == '[' || c == ']');
+}
+static int invite_key_char(int c)
+{
+    return c > 0 && c < 128 && (isalnum(c) || c == '-' || c == '_');
+}
+static int valid_invite(const char *code)
+{
+    if (strncmp(code, "WBT1/", 5))
+        return valid_steam_invite(code);
+    const char *endpoint = code + 5, *end = endpoint;
+    while (tcp_address_char((unsigned char)*end))
+        end++;
+    if (end == endpoint || *end != '/' || strlen(end + 1) != 22)
+        return 0;
+    for (const char *key = end + 1; *key; key++)
+        if (!invite_key_char((unsigned char)*key))
+            return 0;
+    return 1;
+}
+/* Chat messages can contain either kind of invite, followed by punctuation. */
 static int clipboard_invite(void)
 {
     if (!OpenClipboard(NULL))
@@ -31,13 +53,23 @@ static int clipboard_invite(void)
     int good = 0;
     if (s)
     {
-        const wchar_t *at = wcsstr(s, L"WB3/");
-        if (at)
+        for (const wchar_t *at = s; *at && !good; at++)
         {
+            int tcp = !wcsncmp(at, L"WBT1/", 5);
+            if (!tcp && wcsncmp(at, L"WB3/", 4))
+                continue;
             char code[192];
-            size_t n = 0;
-            while (n < sizeof(code) - 1 && at[n] < 128 &&
-                   (iswalnum(at[n]) || at[n] == L'/' || at[n] == L'-' || at[n] == L'_'))
+            size_t n = tcp ? 5 : 4;
+            memcpy(code, tcp ? "WBT1/" : "WB3/", n);
+            if (tcp)
+            {
+                while (n < sizeof(code) - 1 && tcp_address_char(at[n]))
+                {
+                    code[n] = (char)at[n];
+                    n++;
+                }
+            }
+            while (n < sizeof(code) - 1 && (invite_key_char(at[n]) || at[n] == L'/'))
             {
                 code[n] = (char)at[n];
                 n++;
@@ -54,9 +86,41 @@ static int clipboard_invite(void)
     CloseClipboard();
     return good;
 }
+static int clipboard_tcp_address(void)
+{
+    if (!OpenClipboard(NULL))
+        return 0;
+    HANDLE h = GetClipboardData(CF_UNICODETEXT);
+    const wchar_t *s = h ? GlobalLock(h) : NULL;
+    int good = 0;
+    if (s)
+    {
+        while (iswspace(*s))
+            s++;
+        char address[64];
+        size_t n = 0;
+        while (n < sizeof(address) - 1 && tcp_address_char(s[n]))
+        {
+            address[n] = (char)s[n];
+            n++;
+        }
+        s += n;
+        while (iswspace(*s))
+            s++;
+        if (n && !*s)
+        {
+            address[n] = 0;
+            snprintf(bus->invite, sizeof(bus->invite), "%s", address);
+            good = 1;
+        }
+        GlobalUnlock(h);
+    }
+    CloseClipboard();
+    return good;
+}
 static int russian(void *self);
 #define T(ru, en) (russian(io) ? (ru) : (en))
-static void start_link(int role)
+static void start_link(int role, int tcp_host)
 {
     if (helper || bus->role)
         return;
@@ -73,13 +137,17 @@ static void start_link(int role)
     /* The network helper runs on the signed CPython runtime the installer put in WebbedCoop\. */
     wchar_t exe[MAX_PATH], cmd[3 * MAX_PATH];
     swprintf(exe, MAX_PATH, L"%ls\\WebbedCoop\\pythonw.exe", runtimeDir);
-    swprintf(cmd, 3 * MAX_PATH, L"\"%ls\" \"%ls\\WebbedCoop\\app\\coop.py\" --link %lu", exe, runtimeDir,
-             GetCurrentProcessId());
+    swprintf(cmd, 3 * MAX_PATH, L"\"%ls\" \"%ls\\WebbedCoop\\app\\coop.py\" --link %lu%ls%ls", exe, runtimeDir,
+             GetCurrentProcessId(), tcp_host ? L" --tcp-host" : L"", russian(io) ? L"" : L" --english");
     STARTUPINFOW si = {.cb = sizeof(si)};
     PROCESS_INFORMATION pi = {0};
-    if (role == HOST)
+    if (role == HOST && !tcp_host)
         bus->invite[0] = 0;
-    snprintf(bus->status_text, sizeof(bus->status_text), "%s", T("Запускается Porthole...", "Starting Porthole..."));
+    snprintf(bus->status_text, sizeof(bus->status_text), "%s",
+             tcp_host || (role == GUEST && !strncmp(bus->invite, "WBT1/", 5))
+                 ? T("Открываю TCP-соединение...", "Opening TCP connection...")
+                 : T("Запускается Porthole...", "Starting Porthole..."));
+    discoveryStarted = 0;
     bus->role = role;
     bus->status = CONNECTING;
     bus->disconnect = 0;
@@ -129,7 +197,7 @@ static void menu_input(void *self)
         snprintf(bus->invite, sizeof(bus->invite), "%s", pendingSteamInvite);
         pendingSteamInvite[0] = 0;
         discoveryStarted = 0;
-        start_link(GUEST);
+        start_link(GUEST, 0);
     }
     if (discoveryStarted && GetTickCount() - discoveryStarted > 1600 && !bus->role)
     {
@@ -138,7 +206,7 @@ static void menu_input(void *self)
         if (count == 1)
         {
             snprintf(bus->invite, sizeof(bus->invite), "%s", found);
-            start_link(GUEST);
+            start_link(GUEST, 0);
         }
         else
             snprintf(bus->status_text, 192, "%s",

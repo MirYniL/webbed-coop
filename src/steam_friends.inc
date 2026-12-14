@@ -12,7 +12,7 @@ static unsigned char (*setPresence)(void *,const char *,const char *);
 static char pendingSteamInvite[192];
 static DWORD discoveryStarted;
 static int published, launchChecked;
-static int valid_invite(const char *code){
+static int valid_steam_invite(const char *code){
     size_t n=strnlen(code,190);
     if(n<9 || n>=150 || strncmp(code,"WB3/",4)!=0)return 0;
     for(size_t i=4;i<n;i++)
@@ -21,7 +21,7 @@ static int valid_invite(const char *code){
 }
 static void queue_invite(const char *line){
     const char prefix[]="+webbedcoop ";
-    if(!strncmp(line,prefix,sizeof(prefix)-1) && valid_invite(line+sizeof(prefix)-1))
+    if(!strncmp(line,prefix,sizeof(prefix)-1) && valid_steam_invite(line+sizeof(prefix)-1))
         snprintf(pendingSteamInvite,sizeof(pendingSteamInvite),"%s",line+sizeof(prefix)-1);
 }
 static void __thiscall joined(JoinCallback *cb,JoinRequest *event){
@@ -40,7 +40,7 @@ static void steam_setup(void){
     if(!launchChecked){
         launchChecked=1;
         const wchar_t *arg=wcsstr(GetCommandLineW(),L"+webbedcoop ");
-        if(arg){char value[160]={0};if(swscanf(arg+12,L"%149hs",value)==1 && valid_invite(value))
+        if(arg){char value[160]={0};if(swscanf(arg+12,L"%149hs",value)==1 && valid_steam_invite(value))
             snprintf(pendingSteamInvite,sizeof(pendingSteamInvite),"%s",value);}
     }
     if(steamFriends || (menuTick>1 && menuTick%120!=0))return;
@@ -68,13 +68,13 @@ static int find_friend_world(char *out,int refresh){
         FriendID id=friendByIndex(steamFriends,i,4);
         if(refresh)requestPresence(steamFriends,id);
         const char *s=presence(steamFriends,id,"webbed_coop_world");
-        if(s && valid_invite(s)){snprintf(out,192,"%s",s);matches++;}
+        if(s && valid_steam_invite(s)){snprintf(out,192,"%s",s);matches++;}
     }
     return matches;
 }
 static void announce_world(void){
     if(!steamFriends)return;
-    int advertise=bus->role==HOST && bus->status==LISTENING && valid_invite(bus->invite) && !bus->disconnect;
+    int advertise=bus->role==HOST && bus->status==LISTENING && valid_steam_invite(bus->invite) && !bus->disconnect;
     if(advertise==published)return;
     if(advertise){
         char text[230];snprintf(text,sizeof(text),"+webbedcoop %s",bus->invite);

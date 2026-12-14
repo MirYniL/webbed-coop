@@ -1,6 +1,6 @@
 /* Webbed Co-op installer: a plain native program, no packer and no temporary unpacking.
    The payload (mod DLL, data.win delta, Python runtime for the network helper) is appended
-   to this exe by tools/pack.py. Run it again to remove the mod.
+   to this exe by tools/pack.py. Run it again to update or remove the mod.
 
    Usage: Webbed-Coop-Setup.exe [--install|--uninstall] [--quiet] [--game "<Webbed folder>"] */
 #define WIN32_LEAN_AND_MEAN
@@ -15,7 +15,6 @@
 #include <wchar.h>
 
 #define WEBBED_APP L"1390350"
-#define PORTHOLE_APP L"4963920"
 static const char *EXE_SHA = "c63cecb63ed471bc68b2e5a0f90c4a0cf15a57266b7af1e2d80a0b04d0116dde";
 static const char *DATA_SHA = "6caf485d6027afa3270ef0ab19595b95e137188168d1244a4a5c05bf9e85398c";
 static const char *PATCHED_SHA = "305e6fe920715e78668502c2440846abc0a604749edcaef70421be8243c8d701";
@@ -397,6 +396,37 @@ static int installed(void)
     game_path(data, L"data.win");
     return exists(dll) || (file_sha(data, sha) && !strcmp(sha, PATCHED_SHA));
 }
+static void payload_path(const Entry *e, wchar_t path[MAX_PATH])
+{
+    wchar_t rel[MAX_PATH];
+    MultiByteToWideChar(CP_UTF8, 0, e->name, -1, rel, MAX_PATH);
+    for (wchar_t *p = rel; *p; p++)
+        if (*p == L'/')
+            *p = L'\\';
+    game_path(path, rel);
+}
+static int installed_payload_matches(void)
+{
+    wchar_t path[MAX_PATH];
+    char sha[65];
+    game_path(path, L"data.win");
+    if (!file_sha(path, sha) || strcmp(sha, PATCHED_SHA))
+        return 0;
+    for (int i = 0; i < entryCount; i++)
+    {
+        const Entry *e = &entries[i];
+        if (!strcmp(e->name, "data.delta"))
+            continue;
+        payload_path(e, path);
+        DWORD n;
+        uint8_t *current = read_all(path, &n);
+        int matches = current && n == e->size && !memcmp(current, e->data, n);
+        free(current);
+        if (!matches)
+            return 0;
+    }
+    return 1;
+}
 static int uninstall(void)
 {
     wchar_t data[MAX_PATH], original[MAX_PATH], path[MAX_PATH];
@@ -496,12 +526,7 @@ static int install(void)
         const Entry *e = &entries[i];
         if (!strcmp(e->name, "data.delta"))
             continue;
-        wchar_t rel[MAX_PATH];
-        MultiByteToWideChar(CP_UTF8, 0, e->name, -1, rel, MAX_PATH);
-        for (wchar_t *p = rel; *p; p++)
-            if (*p == L'/')
-                *p = L'\\';
-        game_path(path, rel);
+        payload_path(e, path);
         if (!replace_file(path, e->data, e->size))
         {
             fail(L"Не удалось записать файлы мода в папку игры.");
@@ -575,10 +600,12 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE prev, PWSTR cmd, int show)
         {
             if (installed())
             {
-                if (box(L"Кооператив уже установлен. Удалить мод и вернуть исходную версию игры?",
+                int same = installed_payload_matches();
+                if (box(same ? L"Эта сборка уже установлена. Удалить мод и вернуть исходную версию игры?"
+                             : L"Установить сборку из этого установщика поверх текущей версии мода?",
                         MB_YESNO | MB_ICONQUESTION) != IDYES)
                     return 0;
-                mode = 2;
+                mode = same ? 2 : 1;
             }
             else
                 mode = 1;
@@ -614,17 +641,8 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE prev, PWSTR cmd, int show)
     if (mode == 2)
         box(L"Мод удалён, оригинальная версия Webbed восстановлена.", MB_ICONINFORMATION);
     else
-    {
-        wchar_t porthole[MAX_PATH];
-        /* 2. Porthole carries the connection over Steam. */
-        if (find_app(L"porthole", L"porthole.exe", porthole))
-            box(L"Кооператив установлен.\n\nЗапустите Webbed из Steam: пункт «Кооператив» есть в главном меню и в паузе.",
-                MB_ICONINFORMATION);
-        else if (box(L"Кооператив установлен.\n\nДля игры по сети нужен бесплатный Porthole из Steam. Открыть его "
-                     L"установку?",
-                     MB_YESNO | MB_ICONQUESTION) == IDYES)
-            open_steam(L"install", PORTHOLE_APP);
-    }
+        box(L"Кооператив установлен.\n\nЗапустите Webbed из Steam. В меню «Кооператив» можно открыть мир по TCP "
+            L"(Tailscale или LAN) либо через Steam, если у обоих уже есть Porthole.", MB_ICONINFORMATION);
     free(payload);
     CloseHandle(lock);
     return 0;

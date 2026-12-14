@@ -1,4 +1,4 @@
-"""Webbed's two-peer transport over Porthole (Steam networking) and room/checkpoint exchange."""
+"""Webbed's two-peer transport over Porthole or direct TCP and room/checkpoint exchange."""
 
 import asyncio
 import base64
@@ -22,8 +22,8 @@ from contextlib import suppress
 from pathlib import Path
 
 PORT = 37942
-PORTHOLE_APP = 4963920
 INVITE = re.compile(r"WB3/([A-Za-z0-9]{4,32})/([A-Za-z0-9_-]{20,24})\Z")
+TCP_INVITE = re.compile(r"WBT1/([0-9a-fA-F.:\[\]]{1,63})/([A-Za-z0-9_-]{22})\Z")
 SPIDER = struct.Struct("<5I8f12I2fI2d3f")
 HEAD = struct.Struct("<9I192s192s64s")
 LIMIT = 24 * 1024 * 1024
@@ -976,16 +976,40 @@ def lobby_password(secret):
     return base64.b32encode(hmac.digest(secret, b"porthole", "sha256")[:10]).decode()
 
 
-def need_porthole():
+def need_porthole(english):
     exe = porthole_exe()
     if exe:
         return exe
-    with suppress(OSError):
-        os.startfile(f"steam://install/{PORTHOLE_APP}")
-    raise ConnectionError("Установите Porthole в Steam (бесплатно) и повторите")
+    raise ConnectionError(
+        "Porthole is missing. Open a TCP world or ask for a TCP invite."
+        if english else "Нет Porthole. Откройте мир TCP или попросите TCP-приглашение."
+    )
 
 
-async def link(pid, profile=None):
+def tcp_endpoint(text):
+    """Accept a numeric IPv4/IPv6 address, optionally with an explicit port."""
+    port = str(PORT)
+    if text.startswith("["):
+        match = re.fullmatch(r"\[([a-fA-F0-9:.]+)\](?::([0-9]{1,5}))?", text)
+        if not match or ":" not in match[1]:
+            raise ValueError("Invalid IPv6 endpoint")
+        text, port = match[1], match[2] or port
+    elif text.count(":") == 1:
+        text, port = text.split(":")
+    if not re.fullmatch(r"[0-9]{1,5}", port) or not 1 <= int(port) <= 65535:
+        raise ValueError("Invalid TCP port")
+    address = ipaddress.ip_address(text)
+    # Bind to the chosen interface. A wildcard would listen on every interface and cannot be shared.
+    if (
+        address.is_unspecified or address.is_multicast
+        or getattr(address, "scope_id", None) or getattr(address, "ipv4_mapped", None)
+        or address == ipaddress.IPv4Address("255.255.255.255")
+    ):
+        raise ValueError("Invalid TCP address")
+    return address, int(port)
+
+
+async def link(pid, profile=None, *, tcp_host=False, english=False):
     # Windows wakes timers every 15.6 ms by default: a 1/60 s sleep would take one or two of
     # those and the friend's frames would leave late and unevenly. 1 ms while we run.
     with suppress(OSError, AttributeError):
@@ -996,6 +1020,9 @@ async def link(pid, profile=None):
     k = ctypes.windll.kernel32
     k.OpenProcess.restype = ctypes.c_void_p
     process = k.OpenProcess(0x100000, False, pid)
+
+    def say(ru, en):
+        return en if english else ru
 
     async def watch():
         while True:
@@ -1014,7 +1041,20 @@ async def link(pid, profile=None):
             for slot in game.profile.glob("save*.sav"):
                 if not (backup / slot.name).exists():
                     atomic(backup / slot.name, slot.read_bytes())
-            exe = need_porthole()
+            if tcp_host:
+                try:
+                    address, port = tcp_endpoint(getstr(game.mem, 36, 192))
+                except ValueError:
+                    raise ValueError(say(
+                        "Скопируйте свой IP Tailscale или LAN",
+                        "Copy your Tailscale or LAN IP address",
+                    )) from None
+                endpoint = f"[{address}]:{port}" if address.version == 6 else f"{address}:{port}"
+                waiting = say("Мир TCP открыт · ждём друга", "TCP world open · waiting for your friend")
+            else:
+                exe = need_porthole(english)
+                address, port = "127.0.0.1", 0
+                waiting = say("Мир открыт · друг войдёт через Steam", "World open · join via Steam")
             secret = secrets.token_bytes(16)
             token = base64.urlsafe_b64encode(secret).decode().rstrip("=")
             busy = False
@@ -1030,7 +1070,7 @@ async def link(pid, profile=None):
                 try:
                     await play_pair(game, r, w, secret, True)
                 except (
-                    ConnectionError,
+                    OSError,
                     ValueError,
                     TimeoutError,
                     asyncio.IncompleteReadError,
@@ -1039,21 +1079,33 @@ async def link(pid, profile=None):
                 finally:
                     active.discard(asyncio.current_task())
                     busy = False
-                    game.status(1, "Мир открыт · друг войдёт через Steam")
+                    game.status(1, waiting)
 
-            # Only Porthole reaches the game port: it listens on loopback alone.
-            server = await asyncio.start_server(join, "127.0.0.1", 0)
+            try:
+                server = await asyncio.start_server(join, str(address), port, flags=socket.AI_NUMERICHOST)
+            except OSError:
+                if not tcp_host:
+                    raise
+                raise ConnectionError(say(
+                    "TCP не открылся: проверьте свой IP и свободен ли порт",
+                    "Could not open TCP: check your IP and whether the port is free",
+                )) from None
             local = server.sockets[0].getsockname()[1]
             tunnel = None
             try:
+                if tcp_host:
+                    setstr(game.mem, 36, 192, f"WBT1/{endpoint}/{token}")
+                    game.status(1, waiting)
+                    await server.serve_forever()
+                    return
                 # Porthole sometimes quits before it reaches Steam (it is still releasing the
                 # previous tunnel, or Steam is busy): start it again a couple of times.
                 for attempt in range(1, 4):
                     game.status(
                         1,
-                        "Запускается Porthole..."
+                        say("Запускается Porthole...", "Starting Porthole...")
                         if attempt == 1
-                        else f"Запускаю Porthole снова ({attempt}/3)...",
+                        else say(f"Запускаю Porthole снова ({attempt}/3)...", f"Retrying Porthole ({attempt}/3)..."),
                     )
                     tunnel = Porthole(
                         exe,
@@ -1081,42 +1133,42 @@ async def link(pid, profile=None):
                 if not INVITE.fullmatch(invite):
                     raise ConnectionError("Porthole выдал неизвестный код")
                 setstr(game.mem, 36, 192, invite)
-                game.status(1, "Мир открыт · друг войдёт через Steam")
-                async with server:
-                    watcher = asyncio.create_task(tunnel.drain())
-                    serving = asyncio.create_task(server.serve_forever())
-                    try:
-                        done, _ = await asyncio.wait(
-                            [watcher, serving], return_when=asyncio.FIRST_COMPLETED
-                        )
-                        for t in done:
-                            t.result()
-                    finally:
-                        for t in (watcher, serving):
-                            t.cancel()
-                        await asyncio.gather(watcher, serving, return_exceptions=True)
+                game.status(1, waiting)
+                await tunnel.drain()
             finally:
+                server.close()
                 tasks = list(active)
                 for task in tasks:
                     task.cancel()
                 await asyncio.gather(*tasks, return_exceptions=True)
+                await server.wait_closed()
                 if tunnel:
                     await tunnel.close()
         else:
-            match = INVITE.fullmatch(getstr(game.mem, 36, 192))
+            invite = getstr(game.mem, 36, 192)
+            tcp = TCP_INVITE.fullmatch(invite)
+            match = tcp or INVITE.fullmatch(invite)
+            invalid_invite = say("Неверное приглашение", "Invalid invite")
             if not match:
-                raise ValueError("Неверное приглашение")
+                raise ValueError(invalid_invite)
             code, key = match.groups()
             secret = base64.urlsafe_b64decode(key + "==")
             if len(secret) != 16:
-                raise ValueError("Неверное приглашение")
+                raise ValueError(invalid_invite)
             direct = os.environ.get("WEBBED_COOP_DIRECT")  # QA only: skip the tunnel
             tunnel = None
             try:
-                if direct:
+                if tcp:
+                    try:
+                        guest_address, port = tcp_endpoint(code)
+                    except ValueError:
+                        raise ValueError(invalid_invite) from None
+                    host_ip = str(guest_address)
+                    game.status(2, say("Подключение по TCP...", "Connecting via TCP..."))
+                elif direct:
                     host_ip, port = "127.0.0.1", int(direct)
                 else:
-                    exe = need_porthole()
+                    exe = need_porthole(english)
                     # A world opened a moment ago may not be visible on Steam yet: retry a few times.
                     for attempt in range(1, 4):
                         game.status(
@@ -1159,9 +1211,16 @@ async def link(pid, profile=None):
                     result = await asyncio.wait_for(
                         asyncio.open_connection(host_ip, port), 15
                     )
-                except TimeoutError:
+                except (OSError, TimeoutError) as exc:
+                    if tcp:
+                        raise ConnectionError(say(
+                            "Хост TCP недоступен. Проверьте сеть и приглашение.",
+                            "TCP host is unreachable. Check the network and the invite.",
+                        )) from None
+                    if not isinstance(exc, TimeoutError):
+                        raise
                     raise ConnectionError("Туннель Steam не открылся") from None
-                game.status(2, "Загружается мир хоста")
+                game.status(2, say("Загружается мир хоста", "Loading the host's world"))
                 session = asyncio.create_task(play_pair(game, *result, secret, False))
                 jobs = [session]
                 if tunnel:
@@ -1180,7 +1239,7 @@ async def link(pid, profile=None):
                 if tunnel:
                     await tunnel.close()
 
-    message = "Сеанс завершён"
+    message = say("Сеанс завершён", "Session ended")
     a, b = asyncio.create_task(network()), asyncio.create_task(watch())
     try:
         done, _ = await asyncio.wait([a, b], return_when=asyncio.FIRST_COMPLETED)
